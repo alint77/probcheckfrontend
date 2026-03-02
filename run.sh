@@ -1,0 +1,1 @@
+TORCH_LOGS='recompiles' torchrun --standalone --nproc_per_node=2 -m scripts.base_train --depth=26 --target-param-data-ratio=8.25 --device-batch-size=16 --fp8 2>&1 | tee pretrain.log

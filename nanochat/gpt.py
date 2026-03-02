@@ -10,20 +10,215 @@ Notable features:
 - no bias in linear layers
 - Group-Query Attention (GQA) support for more efficient inference
 - Flash Attention 3 integration
+- mHC-lite multi-stream residual connections (optional, toggle USE_MHC_LITE)
 """
 
 from functools import partial
 from dataclasses import dataclass
+from contextlib import nullcontext
+import math
+from itertools import permutations
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _checkpoint
 
 from nanochat.common import get_dist_info, print0
 from nanochat.optim import MuonAdamW, DistMuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 on Hopper+ and SDPA fallback elsewhere
 from nanochat.flash_attention import flash_attn
+
+# =============================================================================
+# mHC-lite toggle: set to True to wrap every transformer Block with mHC-lite
+# multi-stream residual connections.  When False the model is identical to the
+# vanilla GPT defined below.
+# =============================================================================
+USE_MHC_LITE = True
+
+# Number of parallel mHC-lite streams.  4 is required for the Triton-fused path.
+MHC_N_STREAMS = 4
+
+# Use Triton-fused kernels for mHC-lite (CUDA + bfloat16 only, falls back to
+# pure PyTorch automatically when conditions are not met).
+MHC_TRITON_FUSED = True
+
+# Checkpoint the mHC-lite pre-map and post-res stages to save activation memory.
+# Trades compute for memory: recomputes these stages during backward.
+MHC_ACTIVATION_CHECKPOINTING = True
+
+# =============================================================================
+# mHC-lite implementation
+# Adapted from /workspace/flash-mHC/src/flash_mhc/block.py
+# Paper: x_{l+1} = H^res_l @ x_l + H^post_l * f(H^pre_l @ x_l)
+# =============================================================================
+
+def _build_permutation_matrices(n: int) -> tuple[torch.Tensor, int]:
+    """Return (n!, n*n) flattened permutation matrices and identity index."""
+    perms = list(permutations(range(n)))
+    mats = torch.zeros(len(perms), n * n)
+    for i, perm in enumerate(perms):
+        for row, col in enumerate(perm):
+            mats[i, row * n + col] = 1.0
+    return mats, 0  # identity is always first permutation
+
+
+class MHCLiteBlock(nn.Module):
+    """mHC-lite wrapper.
+
+    Wraps a residual layer that maps (B, T, C) -> (B, T, C).
+    Internally operates on streams of shape (B*T, n, C) or (T, n, C).
+
+    Forward:
+        x_streams: (..., n, C)  ->  (..., n, C)
+
+    The wrapped layer receives a single (B, T, C) tensor (stream 0 weighted
+    mix) and returns (B, T, C).
+    """
+
+    def __init__(self, n_streams: int, hidden_size: int, layer: nn.Module, triton_fused: bool = True, activation_checkpointing: bool = False) -> None:
+        super().__init__()
+        self.n = n_streams
+        self.C = hidden_size
+        self.nC = n_streams * hidden_size
+        self.layer = layer
+        self.triton_fused = triton_fused
+        self.activation_checkpointing = activation_checkpointing
+
+        n_fact = math.factorial(n_streams)
+        self.n_fact = n_fact
+
+        self.alpha_pre = nn.Parameter(torch.tensor([0.01]))
+        self.alpha_post = nn.Parameter(torch.tensor([0.01]))
+        self.alpha_res = nn.Parameter(torch.tensor([0.01]))
+
+        total_out = n_streams + n_streams + n_fact
+        self.W_all = nn.Linear(self.nC, total_out, bias=True)
+
+        perm_flat, self.identity_idx = _build_permutation_matrices(n_streams)
+        self.register_buffer("perm_mat", perm_flat)
+
+    def _use_activation_checkpointing(self, x_streams: torch.Tensor) -> bool:
+        return (
+            self.activation_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and x_streams.requires_grad
+        )
+
+    # ------------------------------------------------------------------
+    # PyTorch path (always works, any device/dtype)
+    # ------------------------------------------------------------------
+
+    def _mhc_coeffs(self, x_streams: torch.Tensor):
+        """Compute h_pre, h_post, H_merged from x_streams (..., n, C)."""
+        n = self.n
+        dt = x_streams.dtype
+
+        x_flat = x_streams.reshape(*x_streams.shape[:-2], self.nC)
+        x_norm = F.rms_norm(x_flat, (self.nC,))
+
+        all_proj = F.linear(x_norm, self.W_all.weight.to(dt), None)
+        pre_proj, post_proj, res_proj = all_proj.split([n, n, self.n_fact], dim=-1)
+
+        bias = self.W_all.bias.to(dt)
+        h_pre  = torch.sigmoid(self.alpha_pre.to(dt)  * pre_proj  + bias[:n])
+        h_post = 2.0 * torch.sigmoid(self.alpha_post.to(dt) * post_proj + bias[n:2*n])
+        a_res  = F.softmax(self.alpha_res.to(dt) * res_proj + bias[2*n:], dim=-1)
+
+        H_res    = torch.matmul(a_res, self.perm_mat.to(dt)).unflatten(-1, (n, n))
+        H_merged = H_res - h_post.unsqueeze(-1) * h_pre.unsqueeze(-2)
+        return h_pre, h_post, H_merged
+
+    def _pre_map_pytorch(self, x_streams: torch.Tensor):
+        h_pre, h_post, H_merged = self._mhc_coeffs(x_streams)
+        layer_input = torch.matmul(h_pre.unsqueeze(-2), x_streams).squeeze(-2)
+        return layer_input, H_merged, h_post
+
+    def _post_res_pytorch(self, x_streams, layer_output, H_merged, h_post):
+        return (
+            torch.matmul(H_merged, x_streams)
+            + h_post.unsqueeze(-1) * layer_output.unsqueeze(-2)
+        )
+
+    def _forward_pytorch(self, x_streams: torch.Tensor, **kwargs) -> torch.Tensor:
+        use_ckpt = self._use_activation_checkpointing(x_streams)
+        if use_ckpt:
+            layer_input, H_merged, h_post = _checkpoint(
+                self._pre_map_pytorch, x_streams, use_reentrant=False,
+            )
+        else:
+            layer_input, H_merged, h_post = self._pre_map_pytorch(x_streams)
+
+        layer_output = self.layer(layer_input, **kwargs)
+
+        if use_ckpt:
+            return _checkpoint(
+                self._post_res_pytorch, x_streams, layer_output, H_merged, h_post, use_reentrant=False,
+            )
+        return self._post_res_pytorch(x_streams, layer_output, H_merged, h_post)
+
+    # ------------------------------------------------------------------
+    # Triton-fused path (CUDA + bfloat16 + 3D tensor + n==4 only)
+    # ------------------------------------------------------------------
+
+    def _pre_map_triton(self, x_streams: torch.Tensor):
+        n = self.n
+        dt = x_streams.dtype
+        T = x_streams.shape[0]
+
+        x_flat = x_streams.reshape(T, self.nC)
+        all_proj, _ = torch.ops.flash_mhc.fused_rmsnorm_project(x_flat, self.W_all.weight.to(dt))
+        pre_proj, post_proj, res_proj = all_proj.split([n, n, self.n_fact], dim=-1)
+
+        bias = self.W_all.bias.to(dt)
+        h_pre  = torch.sigmoid(self.alpha_pre.to(dt)  * pre_proj  + bias[:n])
+        h_post = 2.0 * torch.sigmoid(self.alpha_post.to(dt) * post_proj + bias[n:2*n])
+        a_res  = F.softmax(self.alpha_res.to(dt) * res_proj + bias[2*n:], dim=-1)
+
+        H_res    = torch.matmul(a_res, self.perm_mat.to(dt)).unflatten(-1, (n, n))
+        H_merged = H_res - h_post.unsqueeze(-1) * h_pre.unsqueeze(-2)
+
+        layer_input = torch.ops.flash_mhc.fused_pre_map(x_streams, h_pre.float())
+        return layer_input, H_merged.float(), h_post.float()
+
+    def _post_res_triton(self, x_streams, layer_output, H_merged, h_post):
+        return torch.ops.flash_mhc.fused_post_res(x_streams, layer_output, H_merged, h_post)
+
+    def _forward_triton(self, x_streams: torch.Tensor, **kwargs) -> torch.Tensor:
+        from flash_mhc import ops as _mhc_ops  # noqa: ensure ops are registered
+        use_ckpt = self._use_activation_checkpointing(x_streams)
+        autotune_ctx = nullcontext() if self.training else _mhc_ops.disable_autotune_temporarily()
+
+        with autotune_ctx:
+            if use_ckpt:
+                layer_input, H_merged, h_post = _checkpoint(
+                    self._pre_map_triton, x_streams, use_reentrant=False,
+                )
+            else:
+                layer_input, H_merged, h_post = self._pre_map_triton(x_streams)
+
+            layer_output = self.layer(layer_input, **kwargs)
+
+            if use_ckpt:
+                return _checkpoint(
+                    self._post_res_triton, x_streams, layer_output, H_merged, h_post, use_reentrant=False,
+                )
+            return self._post_res_triton(x_streams, layer_output, H_merged, h_post)
+
+    def forward(self, x_streams: torch.Tensor, **kwargs) -> torch.Tensor:
+        use_triton = (
+            self.triton_fused
+            and x_streams.is_cuda
+            and x_streams.dtype == torch.bfloat16
+            and x_streams.dim() == 3   # (T, n, C) — no batch dim
+            and self.n == 4
+        )
+        if use_triton:
+            return self._forward_triton(x_streams, **kwargs)
+        return self._forward_pytorch(x_streams, **kwargs)
+
 
 @dataclass
 class GPTConfig:
@@ -37,6 +232,10 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (half context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    # mHC-lite settings (only used when USE_MHC_LITE=True)
+    mhc_n_streams: int = MHC_N_STREAMS
+    mhc_triton_fused: bool = MHC_TRITON_FUSED
+    mhc_activation_checkpointing: bool = MHC_ACTIVATION_CHECKPOINTING
 
 
 def norm(x):
@@ -143,6 +342,34 @@ class Block(nn.Module):
         return x
 
 
+class _BlockMHCAdapter(nn.Module):
+    """Adapts a Block so it can be used as the inner layer of MHCLiteBlock.
+
+    MHCLiteBlock calls layer(layer_input, **kwargs) where layer_input is the
+    pre-mapped (BT, C) tensor and kwargs carries the auxiliary arguments
+    (ve, cos_sin, window_size, kv_cache, _B) that Block.forward expects.
+
+    We unflatten BT -> (B, T) before the Block and re-flatten after.
+    """
+    def __init__(self, block: "Block") -> None:
+        super().__init__()
+        self.block = block
+
+    def forward(self, x, **kwargs):
+        # x: (BT, C) — flatten of (B, T, C)
+        ve          = kwargs.get("ve", None)
+        cos_sin     = kwargs["cos_sin"]
+        window_size = kwargs["window_size"]
+        kv_cache    = kwargs.get("kv_cache", None)
+        B           = kwargs["_B"]
+        # Unflatten to (B, T, C) for Block which expects 3D input
+        BT, C = x.shape
+        T = BT // B
+        x3d = x.reshape(B, T, C)
+        out = self.block(x3d, ve, cos_sin, window_size, kv_cache)
+        return out.reshape(BT, C)
+
+
 class GPT(nn.Module):
     def __init__(self, config, pad_vocab_size_to=64):
         """
@@ -152,6 +379,7 @@ class GPT(nn.Module):
         """
         super().__init__()
         self.config = config
+        self.use_mhc_lite = USE_MHC_LITE
         # Compute per-layer window sizes for sliding window attention
         # window_size is (left, right) tuple: (-1, 0) for full context, (N, 0) for sliding window
         self.window_sizes = self._compute_window_sizes(config)
@@ -160,17 +388,40 @@ class GPT(nn.Module):
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
         if padded_vocab_size != config.vocab_size:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
+
+        # Build transformer blocks, optionally wrapped with mHC-lite
+        if USE_MHC_LITE:
+            n_streams = config.mhc_n_streams
+            print0(f"Using mHC-lite with {n_streams} streams (triton_fused={config.mhc_triton_fused}, activation_checkpointing={config.mhc_activation_checkpointing})")
+            blocks = nn.ModuleList([
+                MHCLiteBlock(
+                    n_streams=n_streams,
+                    hidden_size=config.n_embd,
+                    layer=_BlockMHCAdapter(Block(config, layer_idx)),
+                    triton_fused=config.mhc_triton_fused,
+                    activation_checkpointing=config.mhc_activation_checkpointing,
+                )
+                for layer_idx in range(config.n_layer)
+            ])
+        else:
+            blocks = nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)])
+
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
+            "h": blocks,
         })
         self.lm_head = nn.Linear(config.n_embd, padded_vocab_size, bias=False)
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
-        # Separate parameters so they can have different optimizer treatment
-        self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))   # fake init, real init in init_weights()
-        self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))     # fake init, real init in init_weights()
+        # Disabled with mHC-lite: mHC's H_res (identity-initialized doubly-stochastic matrix)
+        # already owns the residual path. Scaling streams externally breaks its stability guarantee.
+        if USE_MHC_LITE:
+            self.register_parameter("resid_lambdas", None)
+            self.register_parameter("x0_lambdas", None)
+        else:
+            self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))   # fake init, real init in init_weights()
+            self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))     # fake init, real init in init_weights()
         # Value embeddings (ResFormer-style): alternating layers, last layer always included
         head_dim = config.n_embd // config.n_head
         kv_dim = config.n_kv_head * head_dim
@@ -208,7 +459,15 @@ class GPT(nn.Module):
         # Transformer blocks: uniform init with bound = sqrt(3) * std (same standard deviation as normal)
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
-        for block in self.transformer.h:
+
+        # Helper to unwrap a Block whether or not it's wrapped in MHCLiteBlock
+        def _get_block(h_entry):
+            if isinstance(h_entry, MHCLiteBlock):
+                return h_entry.layer.block  # _BlockMHCAdapter.block -> Block
+            return h_entry  # plain Block
+
+        for h_entry in self.transformer.h:
+            block = _get_block(h_entry)
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
@@ -216,18 +475,41 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
-        # Per-layer scalars
-        self.resid_lambdas.fill_(1.0)   # 1.0 => typical residual connections at init
-        self.x0_lambdas.fill_(0.1)      # 0.1 => small initial weight for skip connection to input embedding
+        # Per-layer scalars (not used with mHC-lite)
+        if self.resid_lambdas is not None:
+            self.resid_lambdas.fill_(1.0)   # 1.0 => typical residual connections at init
+        if self.x0_lambdas is not None:
+            self.x0_lambdas.fill_(0.1)      # 0.1 => small initial weight for skip connection to input embedding
 
         # Value embeddings (init like c_v: uniform with same std)
         for ve in self.value_embeds.values():
             torch.nn.init.uniform_(ve.weight, -s, s)
 
         # Gate weights init to zero so gates start at sigmoid(0) = 0.5, scaled by 2 -> 1.0 (neutral)
-        for block in self.transformer.h:
+        for h_entry in self.transformer.h:
+            block = _get_block(h_entry)
             if block.attn.ve_gate is not None:
                 torch.nn.init.zeros_(block.attn.ve_gate.weight)
+
+        # mHC-lite blocks: initialize for identity-like behavior at start of training
+        if USE_MHC_LITE:
+            for mhc in self.transformer.h:
+                assert isinstance(mhc, MHCLiteBlock)
+                n_s = mhc.n
+                torch.nn.init.zeros_(mhc.W_all.weight)
+                bias = mhc.W_all.bias.data
+                # pre bias: stream 0 gets full weight, others near-zero
+                bias[:n_s].fill_(-1.0)
+                bias[0] = 1.0
+                # post bias: same pattern
+                bias[n_s:2*n_s].fill_(-1.0)
+                bias[n_s] = 1.0
+                # residual bias: strongly favour identity permutation
+                bias[2*n_s:].fill_(-8.0)
+                bias[2*n_s + mhc.identity_idx] = 0.0
+                mhc.alpha_pre.data.fill_(0.01)
+                mhc.alpha_post.data.fill_(0.01)
+                mhc.alpha_res.data.fill_(0.01)
 
         # Rotary embeddings
         head_dim = self.config.n_embd // self.config.n_head
@@ -304,8 +586,11 @@ class GPT(nn.Module):
         nparams = sum(p.numel() for p in self.parameters())
         # Exclude non-matmul params: embeddings and per-layer scalars
         value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
-        nparams_exclude = (self.transformer.wte.weight.numel() + value_embeds_numel +
-                          self.resid_lambdas.numel() + self.x0_lambdas.numel())
+        scalar_numel = (
+            (self.resid_lambdas.numel() if self.resid_lambdas is not None else 0) +
+            (self.x0_lambdas.numel() if self.x0_lambdas is not None else 0)
+        )
+        nparams_exclude = self.transformer.wte.weight.numel() + value_embeds_numel + scalar_numel
         h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
         # Sum attention FLOPs per layer, accounting for sliding window
         attn_flops = 0
@@ -332,31 +617,70 @@ class GPT(nn.Module):
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
-        transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
-        scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel()
-        total = wte + value_embeds + lm_head + transformer_matrices + scalars
+        scalars = (
+            (self.resid_lambdas.numel() if self.resid_lambdas is not None else 0) +
+            (self.x0_lambdas.numel() if self.x0_lambdas is not None else 0)
+        )
+        if USE_MHC_LITE:
+            mhc_params, block_params = self._split_mhc_params()
+            transformer_matrices = sum(p.numel() for p in block_params)
+            mhc = sum(p.numel() for p in mhc_params)
+        else:
+            transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
+            mhc = 0
+        total = wte + value_embeds + lm_head + transformer_matrices + mhc + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {
             'wte': wte,
             'value_embeds': value_embeds,
             'lm_head': lm_head,
             'transformer_matrices': transformer_matrices,
+            'mhc_lite': mhc,
             'scalars': scalars,
             'total': total,
         }
+
+    def _split_mhc_params(self):
+        """Split transformer.h params into (mhc_params, inner_block_matrix_params).
+
+        mHC-lite mixing params (W_all weight+bias, alpha_*) go to AdamW.
+        Inner Block matrix params (attn/mlp weights) go to Muon.
+        """
+        assert USE_MHC_LITE
+        mhc_params = []
+        block_params = []
+        for mhc_block in self.transformer.h:
+            mhc_params.append(mhc_block.W_all.weight)
+            mhc_params.append(mhc_block.W_all.bias)
+            mhc_params.append(mhc_block.alpha_pre)
+            mhc_params.append(mhc_block.alpha_post)
+            mhc_params.append(mhc_block.alpha_res)
+            # Inner Block params (attn + mlp matrices)
+            block_params.extend(mhc_block.layer.block.parameters())
+        return mhc_params, block_params
 
     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5):
         model_dim = self.config.n_embd
         ddp, rank, local_rank, world_size = get_dist_info()
 
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
-        resid_params = [self.resid_lambdas]
-        x0_params = [self.x0_lambdas]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
+        resid_params = [self.resid_lambdas] if self.resid_lambdas is not None else []
+        x0_params = [self.x0_lambdas] if self.x0_lambdas is not None else []
+
+        if USE_MHC_LITE:
+            mhc_params, matrix_params = self._split_mhc_params()
+        else:
+            mhc_params = []
+            matrix_params = list(self.transformer.h.parameters())
+
+        assert len(list(self.parameters())) == (
+            len(matrix_params) + len(mhc_params) +
+            len(embedding_params) + len(lm_head_params) +
+            len(value_embeds_params) + len(resid_params) + len(x0_params)
+        )
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -364,13 +688,19 @@ class GPT(nn.Module):
 
         # Build param_groups with all required fields explicit
         param_groups = [
-            # AdamW groups (embeddings, lm_head, scalars)
+            # AdamW groups (embeddings, lm_head)
             dict(kind='adamw', params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
         ]
+        # resid/x0 scalars only exist in vanilla (non-mHC-lite) mode
+        if resid_params:
+            param_groups.append(dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0))
+        if x0_params:
+            param_groups.append(dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0))
+        # mHC-lite mixing params go to AdamW (they include biases and small alphas)
+        if mhc_params:
+            param_groups.append(dict(kind='adamw', params=mhc_params, lr=scalar_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0))
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
@@ -399,11 +729,37 @@ class GPT(nn.Module):
         # Forward the trunk of the Transformer
         x = self.transformer.wte(idx) # embed current token
         x = norm(x)
-        x0 = x  # save initial normalized embedding for x0 residual
-        for i, block in enumerate(self.transformer.h):
-            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+        x0 = x  # save initial normalized embedding for x0 residual (vanilla path only)
+
+        if USE_MHC_LITE:
+            n_streams = self.config.mhc_n_streams
+            # Expand (B, T, C) -> (B*T, n, C): stream 0 = x, streams 1..n-1 = 0
+            # Triton kernels require 3D (T, n, C) with no batch dim, so flatten B and T.
+            BT = B * T
+            x_streams = F.pad(x.reshape(BT, 1, -1), (0, 0, 0, n_streams - 1))  # (BT, n, C)
+
+            for i, mhc_block in enumerate(self.transformer.h):
+                # resid_lambdas and x0_lambdas are disabled with mHC-lite:
+                # H_res (identity-initialized doubly-stochastic matrix) owns the residual path.
+                ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
+                # Pass aux args through kwargs so _BlockMHCAdapter can unpack them
+                x_streams = mhc_block(
+                    x_streams,
+                    ve=ve,
+                    cos_sin=cos_sin,
+                    window_size=self.window_sizes[i],
+                    kv_cache=kv_cache,
+                    _B=B,
+                )
+
+            # Compress: take stream 0 as the output representation -> (B, T, C)
+            x = x_streams[:, 0, :].reshape(B, T, -1)
+        else:
+            for i, block in enumerate(self.transformer.h):
+                x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+                ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
+                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+
         x = norm(x)
 
         # Forward the lm_head (compute logits)
