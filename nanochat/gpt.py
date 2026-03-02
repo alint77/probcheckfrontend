@@ -48,6 +48,13 @@ MHC_TRITON_FUSED = True
 # Trades compute for memory: recomputes these stages during backward.
 MHC_ACTIVATION_CHECKPOINTING = True
 
+# Inject x0 (initial embedding) into stream 0 before each mHC-lite block.
+# This is the mHC-compatible version of x0_lambdas: only stream 0 gets the
+# injection so we don't pollute streams 1..n-1 or break H_res's doubly-stochastic
+# structure.  resid_lambdas remain disabled (they multiplicatively distort all
+# streams before H_res).
+USE_X0_LAMBDAS_WITH_MHC = False
+
 # =============================================================================
 # mHC-lite implementation
 # Adapted from /workspace/flash-mHC/src/flash_mhc/block.py
@@ -413,12 +420,15 @@ class GPT(nn.Module):
         self.lm_head = nn.Linear(config.n_embd, padded_vocab_size, bias=False)
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
-        # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
-        # Disabled with mHC-lite: mHC's H_res (identity-initialized doubly-stochastic matrix)
-        # already owns the residual path. Scaling streams externally breaks its stability guarantee.
+        #   Always disabled with mHC-lite — H_res already owns the residual path.
+        # x0_lambdas: blends initial embedding back in at each layer
+        #   With mHC-lite: only injected into stream 0 (USE_X0_LAMBDAS_WITH_MHC).
         if USE_MHC_LITE:
             self.register_parameter("resid_lambdas", None)
-            self.register_parameter("x0_lambdas", None)
+            if USE_X0_LAMBDAS_WITH_MHC:
+                self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
+            else:
+                self.register_parameter("x0_lambdas", None)
         else:
             self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))   # fake init, real init in init_weights()
             self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))     # fake init, real init in init_weights()
@@ -737,10 +747,13 @@ class GPT(nn.Module):
             # Triton kernels require 3D (T, n, C) with no batch dim, so flatten B and T.
             BT = B * T
             x_streams = F.pad(x.reshape(BT, 1, -1), (0, 0, 0, n_streams - 1))  # (BT, n, C)
+            x0_flat = x0.reshape(BT, -1) if self.x0_lambdas is not None else None
 
             for i, mhc_block in enumerate(self.transformer.h):
-                # resid_lambdas and x0_lambdas are disabled with mHC-lite:
-                # H_res (identity-initialized doubly-stochastic matrix) owns the residual path.
+                # x0 injection into stream 0 only (doesn't break H_res stability)
+                if x0_flat is not None:
+                    x_streams = x_streams.clone()
+                    x_streams[:, 0, :] = x_streams[:, 0, :] + self.x0_lambdas[i] * x0_flat
                 ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
                 # Pass aux args through kwargs so _BlockMHCAdapter can unpack them
                 x_streams = mhc_block(
